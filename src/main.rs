@@ -12,7 +12,7 @@ use anyhow::{Error, anyhow};
 use configparser::ini::Ini;
 use crossterm::event::Event;
 use dirs::config_dir;
-use log::debug;
+use log::error;
 #[cfg(feature = "wgpu")]
 use rat_salsa::WindowBounds;
 #[cfg(feature = "wgpu")]
@@ -161,7 +161,6 @@ fn load_config() -> Result<LogScrollConfig, Error> {
                     .map(|v| v.trim().parse::<u16>().unwrap_or(1))
                     .collect::<Vec<_>>()
             };
-            debug!("parse splitpos {:?} {:?}", s, split_pos);
             let s = ini.get("default", "split_hidden").unwrap_or("".into());
             let split_hidden = if s.is_empty() {
                 Default::default()
@@ -170,7 +169,6 @@ fn load_config() -> Result<LogScrollConfig, Error> {
                     .map(|v| v.trim().parse::<u16>().unwrap_or(1))
                     .collect::<Vec<_>>()
             };
-            debug!("parse splithidden {:?} {:?}", s, split_hidden);
             let theme = ini.get("default", "theme").unwrap_or_default();
             #[cfg(feature = "wgpu")]
             let font = ini.get("default", "font");
@@ -246,7 +244,6 @@ fn store_config(state: &LogScroll, ctx: &GlobalState, cfg: &LogScrollConfig) -> 
                 s.push_str(&v.to_string());
                 s
             });
-        debug!("store area_lengths {:?}", s);
         ini.set("default", "split", Some(s));
         let s = state
             .split
@@ -259,7 +256,6 @@ fn store_config(state: &LogScroll, ctx: &GlobalState, cfg: &LogScrollConfig) -> 
                 s.push_str(&v.to_string());
                 s
             });
-        debug!("store hidden_lengths {:?}", s);
         ini.set("default", "split_hidden", Some(s));
 
         ini.set("default", "theme", Some(cfg.theme.clone()));
@@ -450,7 +446,7 @@ pub fn error(
     state: &mut Scenery,
     _ctx: &mut GlobalState,
 ) -> Result<Control<LogScrollEvent>, Error> {
-    debug!("ERROR {:#?}", event);
+    error!("ERROR {:#?}", event);
     state.error_dlg.append(format!("{:?}", &*event).as_str());
     Ok(Control::Changed)
 }
