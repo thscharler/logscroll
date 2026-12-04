@@ -7,6 +7,7 @@ pub(crate) use rat_salsa;
 #[cfg(feature = "wgpu")]
 pub(crate) use rat_salsa_wgpu as rat_salsa;
 
+use crate::logscroll::LogScroll;
 use anyhow::{Error, anyhow};
 use configparser::ini::Ini;
 use crossterm::event::Event;
@@ -24,18 +25,20 @@ use rat_salsa::poll::PollCrossterm;
 use rat_salsa::poll::{PollQuit, PollTasks, PollTimers};
 use rat_salsa::timer::TimeOut;
 use rat_salsa::{Control, RunConfig, SalsaAppContext, SalsaContext, run_tui};
+#[cfg(feature = "wgpu")]
+use rat_theme4::StyleName;
 use rat_theme4::theme::SalsaTheme;
-use rat_theme4::{StyleName, WidgetStyle, create_salsa_theme};
+use rat_theme4::{WidgetStyle, create_salsa_theme};
 use rat_widget::event::{ConsumedEvent, Dialog, HandleEvent, Regular, ct_event};
 use rat_widget::focus::FocusBuilder;
 use rat_widget::layout::layout_middle;
 use rat_widget::msgdialog::{MsgDialog, MsgDialogState};
-use rat_widget::statusline::{StatusLine, StatusLineState};
 use rat_widget::text::HasScreenCursor;
 use rat_widget::text::clipboard::cli::CliClipboard;
 use rat_widget::text::clipboard::set_global_clipboard;
 use ratatui::buffer::Buffer;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Rect};
+#[cfg(feature = "wgpu")]
 use ratatui::style::Style;
 use ratatui::widgets::StatefulWidget;
 use ropey::Rope;
@@ -44,7 +47,6 @@ use std::fs;
 use std::fs::create_dir_all;
 use std::ops::Range;
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime};
 
 #[cfg(feature = "wgpu")]
 static IMG: &'static [u8] = include_bytes!("lumber-ico.raw");
@@ -124,7 +126,8 @@ fn main() -> Result<(), Error> {
 
 #[derive(Debug, Default)]
 pub struct LogScrollConfig {
-    split_pos: u16,
+    split_pos: Vec<u16>,
+    split_hidden: Vec<u16>,
     theme: String,
     #[cfg(feature = "wgpu")]
     font: Option<String>,
@@ -150,7 +153,24 @@ fn load_config() -> Result<LogScrollConfig, Error> {
                 }
             };
 
-            let split_pos: u16 = ini.get("default", "split").unwrap_or("25".into()).parse()?;
+            let s = ini.get("default", "split").unwrap_or("".into());
+            let split_pos = if s.is_empty() {
+                Default::default()
+            } else {
+                s.split([','])
+                    .map(|v| v.trim().parse::<u16>().unwrap_or(1))
+                    .collect::<Vec<_>>()
+            };
+            debug!("parse splitpos {:?} {:?}", s, split_pos);
+            let s = ini.get("default", "split_hidden").unwrap_or("".into());
+            let split_hidden = if s.is_empty() {
+                Default::default()
+            } else {
+                s.split([','])
+                    .map(|v| v.trim().parse::<u16>().unwrap_or(1))
+                    .collect::<Vec<_>>()
+            };
+            debug!("parse splithidden {:?} {:?}", s, split_hidden);
             let theme = ini.get("default", "theme").unwrap_or_default();
             #[cfg(feature = "wgpu")]
             let font = ini.get("default", "font");
@@ -168,6 +188,7 @@ fn load_config() -> Result<LogScrollConfig, Error> {
 
             return Ok(LogScrollConfig {
                 split_pos,
+                split_hidden,
                 theme: theme.into(),
                 #[cfg(feature = "wgpu")]
                 font,
@@ -180,7 +201,8 @@ fn load_config() -> Result<LogScrollConfig, Error> {
     };
 
     Ok(LogScrollConfig {
-        split_pos: 25,
+        split_pos: Default::default(),
+        split_hidden: Default::default(),
         theme: Default::default(),
         #[cfg(feature = "wgpu")]
         font: None,
@@ -191,7 +213,7 @@ fn load_config() -> Result<LogScrollConfig, Error> {
     })
 }
 
-fn store_config(ctx: &GlobalState, cfg: &LogScrollConfig) -> Result<(), Error> {
+fn store_config(state: &LogScroll, ctx: &GlobalState, cfg: &LogScrollConfig) -> Result<(), Error> {
     #[allow(unused)]
     let ctx = ctx;
 
@@ -213,7 +235,33 @@ fn store_config(ctx: &GlobalState, cfg: &LogScrollConfig) -> Result<(), Error> {
             Ini::default()
         };
 
-        ini.set("default", "split", Some(cfg.split_pos.to_string()));
+        let s = state
+            .split
+            .area_lengths()
+            .iter()
+            .fold(String::new(), |mut s, v| {
+                if !s.is_empty() {
+                    s.push(',');
+                }
+                s.push_str(&v.to_string());
+                s
+            });
+        debug!("store area_lengths {:?}", s);
+        ini.set("default", "split", Some(s));
+        let s = state
+            .split
+            .hidden_lengths()
+            .iter()
+            .fold(String::new(), |mut s, v| {
+                if !s.is_empty() {
+                    s.push(',');
+                }
+                s.push_str(&v.to_string());
+                s
+            });
+        debug!("store hidden_lengths {:?}", s);
+        ini.set("default", "split_hidden", Some(s));
+
         ini.set("default", "theme", Some(cfg.theme.clone()));
         #[cfg(feature = "wgpu")]
         ini.set("default", "font", Some(ctx.font_family()));
@@ -265,14 +313,10 @@ pub enum LogScrollEvent {
     Quit,
     TimeOut(TimeOut),
     Message(String),
-    Status(usize, String),
 
     Load(Rope),
     Append(String),
     Found(usize, usize, Vec<Range<usize>>),
-
-    Cursor,
-    StoreCfg,
 }
 
 impl From<QuitEvent> for LogScrollEvent {
@@ -304,8 +348,7 @@ impl From<TimeOut> for LogScrollEvent {
 
 #[derive(Debug, Default)]
 pub struct Scenery {
-    pub logscroll: logscroll::LogScroll,
-    pub status: StatusLineState,
+    pub logscroll: LogScroll,
     pub error_dlg: MsgDialogState,
 }
 
@@ -316,14 +359,6 @@ pub fn render(
     state: &mut Scenery,
     ctx: &mut GlobalState,
 ) -> Result<(), Error> {
-    let t0 = SystemTime::now();
-
-    let layout = Layout::vertical([
-        Constraint::Fill(1), //
-        Constraint::Length(1),
-    ])
-    .split(area);
-
     #[cfg(feature = "wgpu")]
     {
         let style = ctx.theme.style_style(Style::CONTAINER_BASE);
@@ -346,32 +381,11 @@ pub fn render(
         err.render(err_area, buf, &mut state.error_dlg);
     }
 
-    let el = t0.elapsed().unwrap_or(Duration::from_nanos(0));
-    state
-        .status
-        .status(2, format!("R{} {:.0?}", ctx.count(), el).to_string());
-
-    let status = StatusLine::new()
-        .layout([
-            Constraint::Fill(1),
-            Constraint::Length(12),
-            Constraint::Length(12),
-            Constraint::Length(12),
-        ])
-        .section_styles(vec![
-            ctx.theme.style::<Style>(Style::STATUS_BASE),
-            ctx.theme.style::<Style>(Style::STATUS_BASE),
-            ctx.theme.style::<Style>(Style::STATUS_BASE),
-            ctx.theme.style::<Style>(Style::STATUS_BASE),
-        ]);
-    status.render(layout[1], buf, &mut state.status);
-
     Ok(())
 }
 
 pub fn init(state: &mut Scenery, ctx: &mut GlobalState) -> Result<(), Error> {
     ctx.set_focus(FocusBuilder::build_for(&state.logscroll));
-    ctx.focus().enable_log();
 
     logscroll::init(&mut state.logscroll, ctx)?;
 
@@ -383,15 +397,12 @@ pub fn event(
     state: &mut Scenery,
     ctx: &mut GlobalState,
 ) -> Result<Control<LogScrollEvent>, Error> {
-    let t0 = SystemTime::now();
-
     let mut r = match event {
         LogScrollEvent::Event(event) => {
             ctx.set_focus(FocusBuilder::rebuild_for(
                 &state.logscroll,
                 ctx.take_focus(),
             ));
-            ctx.focus().enable_log();
 
             let mut r = match &event {
                 ct_event!(resized) => Control::Changed,
@@ -419,37 +430,17 @@ pub fn event(
             r
         }
         LogScrollEvent::Quit => {
-            store_config(ctx, &ctx.cfg)?;
+            store_config(&state.logscroll, ctx, &ctx.cfg)?;
             Control::Quit
         }
         LogScrollEvent::Message(s) => {
             state.error_dlg.append(s.as_str());
             Control::Changed
         }
-        LogScrollEvent::Status(n, s) => {
-            state.status.status(*n, s);
-            Control::Changed
-        }
-        LogScrollEvent::StoreCfg => {
-            store_config(ctx, &ctx.cfg)?;
-            Control::Continue
-        }
-        LogScrollEvent::Cursor => {
-            let cursor = format!(
-                "{}:{}",
-                state.logscroll.logtext.cursor().x,
-                state.logscroll.logtext.cursor().y
-            );
-            state.status.status(1, cursor);
-            Control::Changed
-        }
         _ => Control::Continue,
     };
 
     r = r.or_else_try(|| logscroll::event(event, &mut state.logscroll, ctx))?;
-
-    let el = t0.elapsed()?;
-    state.status.status(3, format!("E {:.0?}", el).to_string());
 
     Ok(r)
 }
@@ -483,7 +474,7 @@ mod logscroll {
     use rat_widget::focus::{FocusBuilder, FocusFlag, HasFocus, Navigation};
     use rat_widget::paired::{PairSplit, Paired, PairedState, PairedWidget};
     use rat_widget::scrolled::Scroll;
-    use rat_widget::splitter::{Split, SplitState, SplitType};
+    use rat_widget::splitter::{ResizeConstraint, Split, SplitState, SplitType};
     use rat_widget::table::selection::RowSelection;
     use rat_widget::table2::{Table, TableContext, TableState};
     use rat_widget::text::{TextPosition, impl_screen_cursor, upos_type};
@@ -493,7 +484,7 @@ mod logscroll {
     use ratatui::layout::{Constraint, Direction, Layout, Rect};
     use ratatui::style::Style;
     use ratatui::text::{Line, Span};
-    use ratatui::widgets::{Block, BorderType, StatefulWidget, Widget};
+    use ratatui::widgets::{Block, Borders, StatefulWidget, Widget};
     use regex_cursor::engines::dfa::{Regex, find_iter};
     use regex_cursor::{Input, RopeyCursor};
     use ropey::{Rope, RopeBuilder};
@@ -550,12 +541,6 @@ mod logscroll {
         state: &mut LogScroll,
         ctx: &mut GlobalState,
     ) -> Result<(), Error> {
-        let l0 = Layout::vertical([
-            Constraint::Fill(1), //
-            Constraint::Length(1),
-        ])
-        .split(area);
-
         let h_scroll = Scroll::horizontal()
             .begin_symbol(Some("◀"))
             .end_symbol(Some("▶"))
@@ -576,22 +561,31 @@ mod logscroll {
             .direction(Direction::Horizontal)
             .constraints([
                 Constraint::Fill(1), //
-                Constraint::Length(ctx.cfg.split_pos),
+                Constraint::Length(25),
             ])
+            .resize_constraint(1, ResizeConstraint::Fixed)
             .into_widgets();
-        split_layout.render(l0[0], buf, &mut state.split);
+        split_layout.render(area, buf, &mut state.split);
 
+        let cursor = format!(
+            " {}:{} ",
+            state.logtext.cursor().x,
+            state.logtext.cursor().y
+        );
         TextArea::new()
             .vscroll(v_scroll.clone().start_margin(2))
             .hscroll(h_scroll)
             .block(
-                Block::bordered().border_type(BorderType::Rounded).title(
-                    Line::from_iter([
-                        Span::from("log/scroll "),
-                        Span::from(format!("{:?}", ctx.file_path)),
-                    ])
-                    .style(ctx.theme.p.red(7)),
-                ),
+                Block::bordered()
+                    .borders(Borders::TOP)
+                    .title(
+                        Line::from_iter([
+                            Span::from("log/scroll "),
+                            Span::from(format!("{:?}", ctx.file_path)),
+                        ])
+                        .style(ctx.theme.p.red(7)),
+                    )
+                    .title(Line::from(cursor).right_aligned()),
             )
             .styles(ctx.theme.style(WidgetStyle::TEXTVIEW))
             .text_style_idx(0, ctx.theme.p.orange(6))
@@ -608,58 +602,60 @@ mod logscroll {
             .text_style_idx(101, ctx.theme.p.limegreen(2))
             .render(state.split.widget_areas[0], buf, &mut state.logtext);
 
-        // right side
-        buf.set_style(
-            state.split.widget_areas[1],
-            ctx.theme.style::<Style>(Style::CONTAINER_BASE),
-        );
+        if !state.split.is_hidden(1) {
+            // right side
+            buf.set_style(
+                state.split.widget_areas[1],
+                ctx.theme.style::<Style>(Style::CONTAINER_BASE),
+            );
 
-        let l2 = Layout::vertical([
-            Constraint::Length(1), //
-            Constraint::Length(1), //
-            Constraint::Fill(1),
-            Constraint::Length(1),
-        ])
-        .horizontal_margin(1)
-        .split(state.split.widget_areas[1]);
+            let l2 = Layout::vertical([
+                Constraint::Length(1), //
+                Constraint::Length(1), //
+                Constraint::Fill(1),
+                Constraint::Length(1),
+            ])
+            .horizontal_margin(1)
+            .split(state.split.widget_areas[1]);
 
-        let find_area = Rect::new(l2[1].x, l2[1].y, l2[1].width.saturating_sub(1), 1);
-        Paired::new(
-            PairedWidget::new(Span::from("Find")),
-            TextInput::new().styles(ctx.theme.style(WidgetStyle::TEXT)),
-        )
-        .split(PairSplit::Fix1(5))
-        .render(
-            find_area,
-            buf,
-            &mut PairedState::new(&mut (), &mut state.find),
-        );
+            let find_area = Rect::new(l2[1].x, l2[1].y, l2[1].width.saturating_sub(1), 1);
+            Paired::new(
+                PairedWidget::new(Span::from("Find")),
+                TextInput::new().styles(ctx.theme.style(WidgetStyle::TEXT)),
+            )
+            .split(PairSplit::Fix1(5))
+            .render(
+                find_area,
+                buf,
+                &mut PairedState::new(&mut (), &mut state.find),
+            );
 
-        Table::new()
-            .vscroll(v_scroll)
-            .styles(ctx.theme.style(WidgetStyle::TABLE))
-            .data(&state.find_matches)
-            .widths([Constraint::Fill(1)])
-            .row_height(|_, _| 2)
-            .render_cell(0, |v, area, buf, tctx| {
-                render_finddata(
-                    &state.logtext,
-                    state.start_line,
-                    v,
-                    area,
-                    buf,
-                    tctx,
-                    &ctx.theme,
-                )
-            })
-            .render(l2[2], buf, &mut state.find_table);
+            Table::new()
+                .vscroll(v_scroll)
+                .styles(ctx.theme.style(WidgetStyle::TABLE))
+                .data(&state.find_matches)
+                .widths([Constraint::Fill(1)])
+                .row_height(|_, _| 2)
+                .render_cell(0, |v, area, buf, tctx| {
+                    render_finddata(
+                        &state.logtext,
+                        state.start_line,
+                        v,
+                        area,
+                        buf,
+                        tctx,
+                        &ctx.theme,
+                    )
+                })
+                .render(l2[2], buf, &mut state.find_table);
 
-        let matches_area = Rect::new(l2[3].x, l2[3].y, l2[3].width.saturating_sub(1), 1);
-        Line::from(format!("{} matches", state.find_matches.len()))
-            .style(ctx.theme.p.red(7))
-            .render(matches_area, buf);
+            let matches_area = Rect::new(l2[3].x, l2[3].y, l2[3].width.saturating_sub(1), 1);
+            Line::from(format!("{} matches", state.find_matches.len()))
+                .style(ctx.theme.p.red(7))
+                .render(matches_area, buf);
+        }
 
-        split.render(l0[0], buf, &mut state.split);
+        split.render(area, buf, &mut state.split);
 
         Ok(())
     }
@@ -937,6 +933,12 @@ mod logscroll {
     pub fn init(state: &mut LogScroll, ctx: &mut GlobalState) -> Result<(), Error> {
         ctx.focus().first();
 
+        state.split.restore_lengths(
+            &ctx.cfg.split_pos,
+            &ctx.cfg.split_hidden,
+            Direction::Horizontal,
+        );
+
         let file_path = ctx.file_path.clone();
         (state.t_cancel, state.t_live) = ctx.spawn_ext(move |can, chan| {
             loop_file(&file_path, can, chan) //
@@ -1009,8 +1011,21 @@ mod logscroll {
                         let pos = (pos + 1) % themes.len();
                         ctx.theme = create_salsa_theme(&themes[pos]);
                         ctx.cfg.theme = themes[pos].to_string();
-                        ctx.queue_event(LogScrollEvent::StoreCfg);
-                        ctx.queue_event(LogScrollEvent::Status(0, ctx.theme.name().into()));
+                        Control::Changed
+                    }
+                    ct_event!(keycode press SHIFT-F(8)) => {
+                        let themes = salsa_themes();
+                        let pos = themes
+                            .iter()
+                            .position(|v| *v == ctx.theme.name())
+                            .unwrap_or(0);
+                        let pos = if pos == 0 {
+                            themes.len().saturating_sub(1)
+                        } else {
+                            pos - 1
+                        };
+                        ctx.theme = create_salsa_theme(&themes[pos]);
+                        ctx.cfg.theme = themes[pos].to_string();
                         Control::Changed
                     }
                     #[cfg(feature = "wgpu")]
@@ -1029,8 +1044,6 @@ mod logscroll {
                             0
                         };
                         _ = ctx.set_font_family(installed[new_idx].as_str());
-                        ctx.queue_event(LogScrollEvent::StoreCfg);
-                        ctx.queue_event(LogScrollEvent::Status(0, installed[new_idx].clone()));
                         Control::Changed
                     }
 
@@ -1039,18 +1052,11 @@ mod logscroll {
 
                 try_flow!(match state.split.handle(event, Regular) {
                     Outcome::Changed => {
-                        ctx.cfg.split_pos = state.split.area_len(1);
-                        ctx.queue_event(LogScrollEvent::StoreCfg);
                         Control::Changed
                     }
                     r => r.into(),
                 });
-                try_flow!(match state.logtext.handle(event, ReadOnly) {
-                    TextOutcome::Changed | TextOutcome::TextChanged => {
-                        Control::Event(LogScrollEvent::Cursor)
-                    }
-                    r => r.into(),
-                });
+                try_flow!(state.logtext.handle(event, ReadOnly));
                 try_flow!(match state.find.handle(event, Regular) {
                     TextOutcome::TextChanged => {
                         state.find.set_invalid(false);
@@ -1086,8 +1092,6 @@ mod logscroll {
                             // scroll to find
                             let text_range = state.logtext.byte_range(range.0..range.1);
                             state.logtext.set_cursor(text_range.start, false);
-
-                            ctx.queue_event(LogScrollEvent::Cursor);
                         }
                         Control::Changed
                     }
@@ -1101,8 +1105,6 @@ mod logscroll {
                 Control::Continue
             }
             LogScrollEvent::Load(r) => {
-                ctx.queue_event(LogScrollEvent::Status(0, String::default()));
-
                 state.find.set_invalid(false);
                 state.find_matches.clear();
                 state.find_table.clear_offset();
@@ -1122,8 +1124,6 @@ mod logscroll {
                 Control::Changed
             }
             LogScrollEvent::Append(s) => {
-                ctx.queue_event(LogScrollEvent::Cursor);
-
                 let r = append_log(state, &s)?;
                 do_search(state, r, ctx);
 
