@@ -34,7 +34,7 @@ crossterm = { version = "0.29.0" }
 
 rat-salsa = { version = "5.0", features = [], optional = true }
 rat-salsa-wgpu = { version = "2.0", features = ["fallback_font"], optional = true }
-rat-widget = { version = "4.0", features = ["user_directories", "cli-clipboard"] }
+rat-widget = { version = "4.1", features = ["user_directories", "cli-clipboard"] }
 rat-theme4 = { version = "5" }
 
 
